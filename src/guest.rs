@@ -25,27 +25,44 @@ const MODELS: [(&str, u32); 2] = [("astra", 500_000), ("flash", 128_000)];
 const FLASH_ROLES: [&str; 3] = ["scout", "task", "sonic"];
 
 pub(crate) async fn run(
-    socket: PathBuf,
+    socket: Option<PathBuf>,
+    mcp: Option<PathBuf>,
     args: impl Iterator<Item = OsString>,
 ) -> anyhow::Result<ExitStatus> {
     let directory = tempfile::tempdir().context("create guest agent directory")?;
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .context("bind guest relay")?;
-    let port = listener
-        .local_addr()
-        .context("read guest relay address")?
-        .port();
-    write_agent_config(directory.path(), port).context("write guest agent config")?;
-    let server = tokio::spawn(serve_relay(listener, socket, RELAY_IDLE_TIMEOUT));
-    let result = Command::new(crate::OMP)
+    let mut command = Command::new(crate::OMP);
+    if let Some(path) = mcp {
+        std::fs::copy(path, directory.path().join("mcp.json"))
+            .context("install MCP relay configuration")?;
+        // Containers share a home, not a mount namespace. A daemon in another
+        // sandbox cannot open this launch's relay or its private socket paths.
+        command.env("OMP_DAEMON_DIR", directory.path().join("run"));
+    }
+    let server = if let Some(socket) = socket {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .context("bind guest relay")?;
+        write_agent_config(directory.path(), listener.local_addr()?.port())
+            .context("write guest agent config")?;
+        command
+            .env("NO_PROXY", LOCAL_NO_PROXY)
+            .env("no_proxy", LOCAL_NO_PROXY);
+        Some(tokio::spawn(serve_relay(
+            listener,
+            socket,
+            RELAY_IDLE_TIMEOUT,
+        )))
+    } else {
+        None
+    };
+    let result = command
         .args(args)
         .env(AGENT_DIR_VAR, directory.path())
-        .env("NO_PROXY", LOCAL_NO_PROXY)
-        .env("no_proxy", LOCAL_NO_PROXY)
         .status()
         .await;
-    server.abort();
+    if let Some(server) = server {
+        server.abort();
+    }
     result.with_context(|| format!("run {}", crate::OMP))
 }
 
@@ -118,7 +135,9 @@ fn agent_config() -> Value {
         .into_iter()
         .map(|role| (role.to_owned(), Value::String("bridge/flash".into())))
         .collect::<Map<String, Value>>();
+    // Each launch gets a fresh agent directory, but the bridge is already configured.
     json!({
+        "startup": {"setupWizard": false, "quiet": true},
         "modelRoles": {"default": "bridge/astra:medium"},
         "task": {"agentModelOverrides": overrides},
     })
