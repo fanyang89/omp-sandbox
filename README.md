@@ -1,90 +1,133 @@
-# omp-sandbox
+# omp-sandbox · Cheat sheet
 
-Run the entire [Oh My Pi](https://github.com/can1357/oh-my-pi) process in a
-rootless Podman container with a dedicated Git worktree and YOLO approvals.
-The host launcher never falls back to running OMP on the host.
+Run [Oh My Pi](https://github.com/can1357/oh-my-pi) in a rootless Podman
+container with its own Git worktree. **Tool calls are auto-approved (YOLO)**
+inside the container. The launcher never falls back to a host OMP session.
 
-## Requirements
+## Start here
 
-- Linux, Git, rootless Podman and a standalone Linux `omp` binary.
-- [agent-sandbox v0.2.0](https://github.com/kubermatic-labs/agent-sandbox/tree/v0.2.0)
-  on `PATH`. Build with `make build` and put `dist/agent-sandbox` on `PATH`.
+Run these commands as a non-root user in the **primary checkout** of the
+project you want OMP to work on. It must have at least one commit.
+[Install first](#install) if `omp-sandbox` is not on `PATH`.
 
-## Installation
+```sh
+omp-sandbox --gateway -n parser -- models bridge  # Check available models
+omp-sandbox --gateway -n parser                   # Start interactive OMP
+# After leaving OMP:
+omp-sandbox --list                               # Find the worktree path
+omp-sandbox --stop parser                        # Stop the container, keep edits
+```
 
-Build with stable Rust and Cargo. For `--gateway`, the same executable runs
-on the host and inside the container. Use a static musl build to avoid
-depending on the container's glibc version:
+`--gateway` uses your host OMP account. **Any process in that sandbox can
+spend model quota while the launcher is running.** Omit it to run without
+host model access.
+
+## Command reference
+
+```text
+omp-sandbox [--gateway] [-n NAME] [-- OMP_ARGS...]
+omp-sandbox --list
+omp-sandbox --stop NAME
+```
+
+| Goal | Command |
+| --- | --- |
+| Check the container without calling a model | `omp-sandbox -n smoke -- --version` |
+| Start with an auto-generated name | `omp-sandbox --gateway` |
+| Reopen a named workspace | `omp-sandbox --gateway -n parser` |
+| Run a second workspace in another terminal | `omp-sandbox --gateway -n tests` |
+| Use Flash for the main session | `omp-sandbox --gateway -n parser -- --model bridge/flash` |
+| Show launcher help | `omp-sandbox --help` |
+| Show OMP help inside the container | `omp-sandbox -n smoke -- --help` |
+
+- **Before `--`**: launcher flags. **After `--`**: arguments passed to OMP.
+- **Names**: 1–32 lowercase letters, digits or hyphens; start with a letter or digit. `-n` is short for `--name`.
+- **Reopening**: keep the same `--gateway` setting. To switch it, stop the container first so its mounts can change.
+- **Stopping**: ends active sessions for that name. It does not merge changes or delete the worktree.
+
+## Run one prompt and exit
+
+```sh
+# Read-only prompt: no tools, no session saving, no generated title.
+omp-sandbox --gateway -n parser -- --no-tools --no-session --no-title \
+  -p 'Explain the difference between a lexer and a parser.'
+
+# Let OMP inspect files and delegate with its default tools.
+omp-sandbox --gateway -n parser -- --no-session --no-title --wait-async \
+  -p 'Ask a scout to locate the parser entry point and summarize the result.'
+```
+
+| Gateway model | Used for |
+| --- | --- |
+| `bridge/astra` | Main session by default, medium reasoning effort |
+| `bridge/flash` | `scout`, `task` and `sonic` subagents by default |
+
+Subagents run in the **same container and worktree** as their parent. Use
+separate names for parallel work that needs separate files. Gateway sessions
+use a temporary agent directory: files persist, but settings and conversation
+history are discarded on normal exit.
+
+## Review changes on the host
+
+New worktrees start at `HEAD` on `asb/<name>`. Uncommitted changes in the
+primary checkout are **not copied**. For the `parser` example:
+
+```sh
+omp-sandbox --list
+# Paste the PATH shown for parser when prompted (Bash).
+read -r -p 'Worktree path: ' wt
+git -C "$wt" status --short                # Includes untracked files
+git -C "$wt" diff                          # Unstaged edits
+git -C "$wt" diff --cached                 # Staged edits
+git log --oneline HEAD..asb/parser         # Commits not in your current branch
+```
+
+Review generated code before running it on the host. Only committed changes
+can be merged from `asb/parser`; the launcher never merges automatically.
+
+## Install
+
+Requires Linux, Git, rootless Podman, a standalone Linux `omp` executable,
+and [agent-sandbox v0.2.0](https://github.com/kubermatic-labs/agent-sandbox/tree/v0.2.0).
+If the backend is missing, build it with Go and Make from a directory
+outside your project:
+
+```sh
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+git clone --depth 1 --branch v0.2.0 https://github.com/kubermatic-labs/agent-sandbox.git
+make -C agent-sandbox build
+install -Dm755 agent-sandbox/dist/agent-sandbox "$HOME/.local/bin/agent-sandbox"
+```
+
+From the **omp-sandbox source directory**, use stable Rust and `rustup`.
+The same executable runs on the host and in the guest. A static musl build
+avoids container glibc compatibility issues. No Python files are needed.
 
 ```sh
 target="$(uname -m)-unknown-linux-musl"
 rustup target add "$target"
 cargo install --locked --path . --target "$target"
+command -v omp-sandbox agent-sandbox omp podman
+podman info --format '{{.Host.Security.Rootless}}'  # Expect true
 ```
 
-Put Cargo's bin directory (normally `~/.cargo/bin`) on `PATH`. No Python
-runtime or companion files are needed. Stop existing gateway containers
-with the old launcher before upgrading so the backend recreates their mounts.
+Keep both bin directories on `PATH` in new shells. When upgrading from the
+Python launcher, stop existing gateway containers with the old launcher first.
+For offline development checks, run `cargo test --locked` as a non-root user.
 
-## Usage
+## Troubleshooting
 
-From a primary Git checkout with at least one commit:
+| Symptom | What to do |
+| --- | --- |
+| `start in the primary Git checkout` | Run the launcher from the original clone, not a linked worktree. |
+| `project .agent-sandbox overrides are unsupported` | Use a checkout without a project `.agent-sandbox` override, including dangling symlinks. |
+| `bridge` models missing | Stop the named container, then reopen with `--gateway` and `-- models bridge`. Listing models checks configuration, not upstream authentication. |
+| `task` or `sonic` prints DSML instead of calling `read` | In OMP 19.8.14, `--no-tools --tools=task,wait,read` left these children with no tools. Use default tools for trusted delegation. Removing `--no-tools` expands permissions; it is not an equivalent allowlist. |
+| HTTP `413` / `429` / `502` | Reduce the request size / reduce concurrent calls / check host OMP model access and upstream availability. |
 
-```sh
-omp-sandbox -- --version         # smoke test with an auto-generated name
-omp-sandbox -n parser            # create or reopen the parser worktree
-omp-sandbox --list
-omp-sandbox --stop parser        # ends active sessions; keeps the worktree
-```
+## Limits and trust boundary
 
-New worktrees start at HEAD on `asb/<name>`. Local edits are not copied.
-Review uncommitted edits at the path printed by `--list`. Reopening a name
-reuses the workspace, not necessarily the conversation. There is no automatic
-merge or deletion. Pass OMP arguments after `--`.
-
-## Optional model access
-
-```sh
-omp-sandbox --gateway -n review -- models bridge
-omp-sandbox --gateway -n review
-omp-sandbox --gateway -n review -- --model bridge/flash
-```
-
-Use the same flag each time you reopen a workspace. Stop the container
-before changing this option, since the mount list changes. The guest uses a
-temporary OMP agent directory. Its session history and settings are discarded
-on normal exit; edited files stay in the worktree.
-
-`--gateway` lets **any process in this sandbox spend host model quota** during
-the launch. It enables two aliases: `bridge/astra` (default, medium effort)
-and `bridge/flash` (task, scout and sonic). The container relay listens on
-container loopback. A read-only mount exposes a Unix socket to the launcher,
-which accepts text chat completions with function tools and runs host
-`omp auth-gateway stdio --no-extensions` from `/` per request. No host TCP
-listener or host credentials are mounted. Requests can contain project data.
-There is no spending cap. Up to six requests run concurrently per launcher,
-with an 8 MiB request limit and a 300 second upstream timeout. The stdio
-gateway buffers the entire answer, including stream events.
-
-## Trust boundary and limitations
-
-- The launcher mounts the OMP executable read-only and uses the backend's
-  network allowlist (including its built-in endpoints). It overrides the
-  default Fedora recipe with `docker.io/library/golang:1` for Git and glibc.
-  The tag is mutable. Project `.agent-sandbox` overrides are refused.
-- The gateway is off by default. Do not copy your host credentials into
-  the container.
-- The backend shares a writable Home volume across containers of one project,
-  including any credentials stored there. Git objects and `asb/*` refs are
-  partially writable. Use only for cooperating workers on trusted projects.
-  Avoid mixing this wrapper with other agent-sandbox configurations in the
-  same project. Treat generated code as untrusted before running it on the host.
-- OMP subprocesses and internal fan-out stay in the same container. Separate
-  named launches create separate containers. This does not change host approvals.
-
-## Verification
-
-Run `cargo test --locked` as an unprivileged user. The offline tests exercise
-the launcher, Unix socket gateway, stdio protocol and guest relay without
-using Podman or model quota. For a container smoke test, run
-`omp-sandbox -- --version` and `omp-sandbox --gateway -- models bridge`.
+- **Trusted projects only.** Containers in one project share a writable home volume, including credentials saved there. Git objects and `asb/*` refs are partially writable. Do not mix backend configurations in the same project or copy host credentials into the container.
+- **Network and mounts.** The backend network allowlist includes built-in endpoints. OMP is mounted read-only. The base recipe uses the mutable `docker.io/library/golang:1` tag for Git and glibc.
+- **Gateway off by default.** Guest loopback forwards text chat completions and function tools over a Unix socket in a read-only mount. The host runs `omp auth-gateway stdio --no-extensions` from `/` per request. No host TCP listener or credential mount is needed. Requests may contain project data.
+- **Per launcher:** six simultaneous upstream requests, 8 MiB per request, 300-second upstream timeout, no spending cap. The gateway buffers the full response, including stream events.
