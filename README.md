@@ -6,11 +6,25 @@ The host launcher never falls back to running OMP on the host.
 
 ## Requirements
 
-- Linux, Python 3.10+, Git, rootless Podman and a standalone Linux `omp` binary.
+- Linux, Git, rootless Podman and a standalone Linux `omp` binary.
 - [agent-sandbox v0.2.0](https://github.com/kubermatic-labs/agent-sandbox/tree/v0.2.0)
   on `PATH`. Build with `make build` and put `dist/agent-sandbox` on `PATH`.
-- Keep `omp-sandbox`, `gateway.py` and `guest.py` together. Put a symlink to
-  the executable `omp-sandbox` on `PATH`.
+
+## Installation
+
+Build with stable Rust and Cargo. For `--gateway`, the same executable runs
+on the host and inside the container. Use a static musl build to avoid
+depending on the container's glibc version:
+
+```sh
+target="$(uname -m)-unknown-linux-musl"
+rustup target add "$target"
+cargo install --locked --path . --target "$target"
+```
+
+Put Cargo's bin directory (normally `~/.cargo/bin`) on `PATH`. No Python
+runtime or companion files are needed. Stop existing gateway containers
+with the old launcher before upgrading so the backend recreates their mounts.
 
 ## Usage
 
@@ -70,9 +84,7 @@ gateway buffers the entire answer, including stream events.
 
 ## Verification
 
-Run `python3 -m unittest` for offline launcher and gateway tests. A live smoke
-test with OMP 19.8.14 and agent-sandbox v0.2.0 returned `ASTRA_OK` from the
-default Astra medium route and `FLASH_OK` from `bridge/flash` in separate
-containers. Each forwarded one request. The test checked the final OMP output
-with tools, titles and session saving disabled. It did not exercise tool calls
-or automatic subagent routing.
+Run `cargo test --locked` as an unprivileged user. The offline tests exercise
+the launcher, Unix socket gateway, stdio protocol and guest relay without
+using Podman or model quota. For a container smoke test, run
+`omp-sandbox -- --version` and `omp-sandbox --gateway -- models bridge`.
